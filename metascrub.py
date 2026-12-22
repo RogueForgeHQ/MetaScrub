@@ -24,10 +24,37 @@ from PIL.ExifTags import TAGS, GPSTAGS
 # GPS helpers
 # ---------------------------------------------------------------------------
 
-def _to_degrees(value: tuple) -> float:
-    """Convert EXIF GPS (degrees, minutes, seconds) tuple to decimal degrees."""
-    d, m, s = value
-    return float(d) + (float(m) / 60.0) + (float(s) / 3600.0)
+def _val_to_float(v: Any) -> float:
+    """Helper to convert a single EXIF value (float, int, tuple rational) to float."""
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, tuple):
+        if len(v) == 1:
+            return _val_to_float(v[0])
+        if len(v) == 2:
+            num, den = v
+            return float(num) / float(den) if den else 0.0
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _to_degrees(value: Any) -> float:
+    """Convert EXIF GPS value to decimal degrees."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, tuple):
+        if len(value) == 1:
+            return _val_to_float(value[0])
+        if len(value) == 3:
+            d = _val_to_float(value[0])
+            m = _val_to_float(value[1])
+            s = _val_to_float(value[2])
+            return d + (m / 60.0) + (s / 3600.0)
+        if len(value) == 2:
+            return _val_to_float(value)
+    return 0.0
 
 
 def get_gps_coords(gps_info: dict) -> dict[str, float] | None:
@@ -40,19 +67,23 @@ def get_gps_coords(gps_info: dict) -> dict[str, float] | None:
     lon = gps_info.get("GPSLongitude")
     lon_ref = gps_info.get("GPSLongitudeRef")
 
-    if not all([lat, lat_ref, lon, lon_ref]):
+    if lat is None or lon is None:
         return None
 
     try:
         latitude = _to_degrees(lat)
-        if lat_ref in ("S", "s"):
+        if isinstance(lat_ref, bytes):
+            lat_ref = lat_ref.decode("utf-8", errors="ignore")
+        if str(lat_ref).strip().upper() in ("S", "SOUTH"):
             latitude = -latitude
 
         longitude = _to_degrees(lon)
-        if lon_ref in ("W", "w"):
+        if isinstance(lon_ref, bytes):
+            lon_ref = lon_ref.decode("utf-8", errors="ignore")
+        if str(lon_ref).strip().upper() in ("W", "WEST"):
             longitude = -longitude
 
-        return {"lat": latitude, "lon": longitude}
+        return {"lat": round(latitude, 6), "lon": round(longitude, 6)}
     except (TypeError, ValueError):
         return None
 
@@ -79,14 +110,20 @@ def scan_image(path: Path) -> dict[str, Any]:
         for tag_id, value in exif.items():
             tag_name = TAGS.get(tag_id, tag_id)
 
-            if tag_name == "GPSInfo":
-                # GPSInfo is nested; decode its sub-tags too.
-                for gps_tag_id, gps_value in value.items():
-                    gps_tag_name = GPSTAGS.get(gps_tag_id, gps_tag_id)
-                    gps_info[gps_tag_name] = gps_value
-                decoded[tag_name] = gps_info
+            if tag_name == "GPSInfo" or tag_id == 34853:
+                try:
+                    sub_ifd = exif.get_ifd(tag_id)
+                    for gps_tag_id, gps_val in sub_ifd.items():
+                        gps_tag_name = GPSTAGS.get(gps_tag_id, gps_tag_id)
+                        gps_info[gps_tag_name] = gps_val
+                except Exception:
+                    if isinstance(value, dict):
+                        for gps_tag_id, gps_val in value.items():
+                            gps_tag_name = GPSTAGS.get(gps_tag_id, gps_tag_id)
+                            gps_info[gps_tag_name] = gps_val
+                decoded["GPSInfo"] = gps_info
             else:
-                decoded[tag_name] = value
+                decoded[str(tag_name)] = value
 
         coords = get_gps_coords(gps_info) if gps_info else None
 
@@ -126,7 +163,6 @@ def format_scan(result: dict[str, Any]) -> str:
     if not found_any:
         lines.append("\n📷 Camera info: None found")
 
-    # Show remaining tags that weren't covered above.
     skipped = set(interesting) | {"GPSInfo"}
     other = {k: v for k, v in exif.items() if k not in skipped}
     if other:
@@ -135,7 +171,7 @@ def format_scan(result: dict[str, Any]) -> str:
             lines.append(f"   {k}: {v}")
 
     lines.append("\n" + "=" * 60)
-    if gps or exif:
+    if gps or (exif and len(exif) > 0):
         lines.append("⚠️  This image contains metadata. Run 'scrub' to remove it.")
     else:
         lines.append("✅ No EXIF metadata detected.")
@@ -154,7 +190,6 @@ def scrub_image(input_path: Path, output_path: Path | None = None) -> Path:
         output_path = input_path.with_name(f"{stem}_scrubbed{suffix}")
 
     with Image.open(input_path) as img:
-        # Re-save without EXIF. exif=b"" tells Pillow to write no EXIF block.
         img.save(output_path, exif=b"")
 
     return output_path
