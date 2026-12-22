@@ -163,7 +163,7 @@ def format_scan(result: dict[str, Any]) -> str:
     if not found_any:
         lines.append("\n📷 Camera info: None found")
 
-    skipped = set(interesting) | {"GPSInfo"}
+    skipped = set(interesting) | {"GPSInfo", "Orientation"}
     other = {k: v for k, v in exif.items() if k not in skipped}
     if other:
         lines.append(f"\n📋 Other EXIF tags ({len(other)}):")
@@ -171,7 +171,7 @@ def format_scan(result: dict[str, Any]) -> str:
             lines.append(f"   {k}: {v}")
 
     lines.append("\n" + "=" * 60)
-    if gps or (exif and len(exif) > 0):
+    if gps or any(key != "Orientation" for key in exif):
         lines.append("⚠️  This image contains metadata. Run 'scrub' to remove it.")
     else:
         lines.append("✅ No EXIF metadata detected.")
@@ -190,7 +190,20 @@ def scrub_image(input_path: Path, output_path: Path | None = None) -> Path:
         output_path = input_path.with_name(f"{stem}_scrubbed{suffix}")
 
     with Image.open(input_path) as img:
-        img.save(output_path, exif=b"")
+        # Keep only the rotation flag, so the photo does not end up sideways.
+        orientation = img.getexif().get(0x0112)
+        options: dict[str, Any] = {}
+
+        # JPEG: reuse the original compression settings, so quality is not lost.
+        if img.format == "JPEG":
+            options["quality"] = "keep"
+
+        if orientation and orientation != 1:
+            exif = Image.Exif()
+            exif[0x0112] = orientation
+            options["exif"] = exif
+
+        img.save(output_path, **options)
 
     return output_path
 
@@ -236,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
         out = scrub_image(args.image, args.output)
         print(f"✅ Scrubbed: {args.image}")
         print(f"   Saved to: {out}")
-        print("   (All EXIF metadata removed. Nothing was uploaded.)")
+        print("   (Personal EXIF data removed. Quality and rotation kept. Nothing was uploaded.)")
         return 0
 
     parser.print_help()
